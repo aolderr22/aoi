@@ -1,69 +1,52 @@
-import logging
 import os
-from contextlib import asynccontextmanager
-from azure.ai.projects import AIProjectClient
-from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
-from app.azure_data import (load_employee_data, load_task_data)
-from app.schemas import (
-    Employee,
-    HealthResponse,
-    RecommendEmployeeRequest,
-    EmployeeRecommendationResponse,
-    Task,
-)
-from app.recommendation_service import (recommend_employee, map_employees_to_tasks)
+from azure.identity import (DefaultAzureCredential, get_bearer_token_provider)
+from fastapi import FastAPI
+from contextlib import asynccontextmanager
+from .agents import (get_skill_similarity_investigator_agent, get_skill_matching_agent)
+from .azure_loaders import (load_employee_data, load_task_data)
+from .employee_services import rank_employee_task_matches
+from .language_models import (get_embeddings_model, get_primary_language_model)
+from .schemas import (Employee, Task)
 
 load_dotenv()
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize Azure clients and load employee records."""
-    project_endpoint = os.getenv("PROJECT_ENDPOINT")
-    model_name = os.getenv("MODEL_NAME")
-
-    if not project_endpoint:
-        raise RuntimeError("PROJECT_ENDPOINT is missing from .env")
-
-    if not model_name:
-        raise RuntimeError("MODEL_NAME is missing from .env")
+    azure_foundry_project_endpoint = os.getenv("AZURE_FOUNDRY_PROJECT_ENDPOINT")
+    azure_foundry_model_endpoint = os.getenv("AZURE_FOUNDRY_MODEL_ENDPOINT")
+    azure_foundry_model_name = os.getenv("AZURE_FOUNDRY_MODEL_NAME")
+    azure_foundry_embedding_model_name = os.getenv("AZURE_FOUNDRY_EMBEDDING_MODEL_NAME")
+    account_url = os.environ["AZURE_STORAGE_ACCOUNT_URL"]
+    container_name_employees = os.environ["AZURE_STORAGE_CONTAINER_EMPLOYEES"]
+    blob_name_employees = os.environ["AZURE_STORAGE_BLOB_NAME_EMPLOYEES"]
+    container_name_tasks = os.environ["AZURE_STORAGE_CONTAINER_TASKS"]
+    blob_name_tasks = os.environ["AZURE_STORAGE_BLOB_NAME_TASKS"]
 
     credential = DefaultAzureCredential()
-    project_client = None
 
-    try:
-        project_client = AIProjectClient(
-            endpoint=project_endpoint,
-            credential=credential,
-        )
+    token_provider = get_bearer_token_provider(
+        credential,
+        "https://ai.azure.com/.default",
+    )
+    app.state.employee_data = load_employee_data(account_url, container_name_employees, blob_name_employees)
+    app.state.task_data = load_task_data(account_url, container_name_tasks, blob_name_tasks)
 
-        app.state.openai_client = project_client.get_openai_client()
-        app.state.model_name = model_name
-        app.state.employees = [
-            Employee.model_validate(record)
-            for record in load_employee_data()
-        ]
+    primary_language_model = get_primary_language_model(azure_foundry_model_name, azure_foundry_project_endpoint, token_provider)
+    app.state.primary_language_model = primary_language_model
 
-        app.state.tasks = [
-            Task.model_validate(record)
-            for record in load_task_data()
-        ]
+    embeddings_model = get_embeddings_model(azure_foundry_embedding_model_name, azure_foundry_model_endpoint, token_provider)
+    app.state.embeddings_model = embeddings_model
 
-        logger.info(
-            "Azure clients initialized; loaded %s employees and %s tasks.",
-            len(app.state.employees),
-            len(app.state.tasks),
-        )
+    app.state.skill_similarity_investigator_agent = get_skill_similarity_investigator_agent(primary_language_model)
+    app.state.skill_matching_agent = get_skill_matching_agent(primary_language_model)
 
-        yield
+    yield
 
-    finally:
-        if project_client is not None:
-            project_client.close()
-        credential.close()
+    # Shutdown operations
+    credential.close()
+
+    print("AOI Employee API shut down.")
 
 app = FastAPI(
     title="AOI Employee API",
@@ -72,14 +55,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-@app.get("/health", response_model=HealthResponse)
-def health_check():
-    return HealthResponse(
-        status="ok",
-        data_records=len(app.state.employees),
-        task_records=len(app.state.tasks),
-    )
-
 @app.get(
     "/employees",
     name="list_employees",
@@ -87,49 +62,15 @@ def health_check():
 )
 def list_employees():
     """Return all employee records."""
-    return app.state.employees
+    return app.state.employee_data
 
 @app.get(
-    "/tasks",
-    name="list_tasks",
-    response_model=list[Task],
+    "/createPods",
+    name="create_pods",
 )
-def list_tasks():
-    """Return all task records."""
-    return app.state.tasks
-
-@app.post(
-    "/recommend-employee",
-    response_model=EmployeeRecommendationResponse,
-)
-def recommend_employee_endpoint(request: RecommendEmployeeRequest):
-    try:
-        result = recommend_employee(
-            openai_client=app.state.openai_client,
-            model_name=app.state.model_name,
-            employees=app.state.employees,
-            task=request.task,
-        )
-
-        return result
-
-    except Exception as exc:
-        logger.exception("Employee recommendation failed.")
-        raise HTTPException(
-            status_code=502,
-            detail="Could not generate an employee recommendation.",
-        ) from exc
-
-@app.post(
-    "/map-employees-to-tasks",
-    response_model=str,
-)
-def map_employees_to_tasks_endpoint():
-    result = map_employees_to_tasks(
-        openai_client=app.state.openai_client,
-        model_name=app.state.model_name,
-        employees=app.state.employees,
-        tasks=app.state.tasks,
-    )
-
-    return result
+def create_pods():
+    learning_ranked, leadership_ranked = rank_employee_task_matches(app.state.task_data,
+                                                                    app.state.employee_data, 
+                                                                    app.state.skill_similarity_investigator_agent, 
+                                                                    app.state.skill_matching_agent)
+    return (learning_ranked, leadership_ranked)
