@@ -29,6 +29,7 @@ def match_task_to_skills(
                 {"role": "user", "content": similarity_prompt}
             ]
         })
+        print("Similarity result:", similarity_result)
 
         similarity_report = similarity_result["structured_response"]
 

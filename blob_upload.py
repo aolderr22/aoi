@@ -1,40 +1,51 @@
 import os
-from dotenv import load_dotenv
+import sys
 from pathlib import Path
+
 from azure.core.exceptions import ResourceExistsError
-from azure.storage.blob import BlobServiceClient
 from azure.identity import DefaultAzureCredential
+from azure.storage.blob import BlobServiceClient
+from dotenv import load_dotenv
 
 load_dotenv()
 
-credential = DefaultAzureCredential()
+MODES = {
+    "employees": {
+        "container_env": "AZURE_STORAGE_CONTAINER_EMPLOYEES",
+        "path": Path("data/employees.json"),
+        "blob": "employees/employees.json",
+    },
+    "tasks": {
+        "container_env": "AZURE_STORAGE_CONTAINER_TASKS",
+        "path": Path("data/tasks.json"),
+        "blob": "tasks/tasks.json",
+    },
+}
+
+ALIASES = {"e": "employees", "employee": "employees", "t": "tasks", "task": "tasks"}
+
+mode = sys.argv[1].strip().lower()
+mode = ALIASES.get(mode, mode)
+if mode not in MODES:
+    sys.exit(f"Unknown mode: {sys.argv[1]} (expected one of: {', '.join(MODES)})")
+
+cfg = MODES[mode]
+container_name = os.environ[cfg["container_env"]]
 
 service = BlobServiceClient(
     account_url=os.environ["AZURE_STORAGE_ACCOUNT_URL"],
-    credential=credential,
+    credential=DefaultAzureCredential(),
 )
+container = service.get_container_client(container_name)
 
-container_name = os.environ["AZURE_STORAGE_CONTAINER_EMPLOYEES"]
-
-container = None
 try:
-    container = service.create_container(name=container_name)
+    container.create_container()
     print(f"Created container: {container_name}")
 except ResourceExistsError:
-    container = service.get_container_client(container_name)
     print(f"Container already exists: {container_name}")
 
-# Path to your separate JSON file
-json_path = Path("data/employees.json")
+with cfg["path"].open("rb") as file:
+    container.upload_blob(cfg["blob"], file, overwrite=True)
 
-# Choose the destination name in Azure Blob Storage
-blob_name = "employees/employees.json"
-
-# Upload the file
-blob = container.get_blob_client(blob_name)
-
-with json_path.open("rb") as file:
-    blob.upload_blob(file, overwrite=True)
-
-print(f"Successfully uploaded {json_path.name}")
-print(f"Azure blob name: {blob_name}")
+print(f"Successfully uploaded {cfg['path'].name}")
+print(f"Azure blob name: {cfg['blob']}")
